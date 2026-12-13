@@ -38,10 +38,11 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::common::{DataFusionError, Result};
-use decimal_bytes::Decimal;
+use decimal_bytes::{Decimal, Decimal64NoScale};
 use pgrx::pg_sys;
 use serde::{Deserialize, Serialize};
 use std::hash::Hash;
+use std::str::FromStr;
 use std::sync::Arc;
 use tantivy::aggregation::AggregationLimitsGuard;
 use tantivy::aggregation::Key;
@@ -869,12 +870,21 @@ fn value_f64(value: &PdbOwnedValue) -> Option<f64> {
     }
 }
 
-/// Tantivy's key for a bucket. A NULL bucket takes the sentinel the Tantivy
-/// backend puts on `missing` for the column type, scrubbed to `null` after
-/// serialization. The sentinel has to share the variant of the real keys, since
-/// Tantivy orders keys of different variants by variant; a NUMERIC key decodes
-/// to `F64`. A datetime keeps its microseconds for the timestamp rewrite.
+/// Tantivy's key for a bucket. A NUMERIC key uses its sortable decimal bytes so
+/// exact values remain distinct while Tantivy finalizes the bucket map. A NULL
+/// bucket uses a string sentinel ordered after every encoded decimal key.
 fn intermediate_key(key: PdbOwnedValue, field: &PdbAggFieldRef) -> IntermediateKey {
+    if field.field_type.is_numeric() && matches!(key, PdbOwnedValue::Null) {
+        return IntermediateKey::Str("\0pdb_numeric:g".to_string());
+    }
+    if let Some(bytes) = numeric_sortable_bytes(&key, field) {
+        let hex = bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        return IntermediateKey::Str(format!("\0pdb_numeric:{hex}"));
+    }
+
     match decode_numeric(key, field) {
         PdbOwnedValue::Str(s) => IntermediateKey::Str(s),
         PdbOwnedValue::I64(v) => IntermediateKey::I64(v),
@@ -889,6 +899,56 @@ fn intermediate_key(key: PdbOwnedValue, field: &PdbAggFieldRef) -> IntermediateK
             ColumnType::F64 => IntermediateKey::F64(f64::MAX),
             _ => IntermediateKey::Str(NULL_SENTINEL_MAX.to_string()),
         },
+    }
+}
+
+/// Keep exact NUMERIC values distinct while Tantivy finalizes its bucket map.
+/// `Decimal` bytes sort numerically, so their hex encoding also preserves bucket order.
+fn numeric_sortable_bytes(key: &PdbOwnedValue, field: &PdbAggFieldRef) -> Option<Vec<u8>> {
+    let decimal = match (&field.field_type, key) {
+        (SearchFieldType::Numeric64(_, scale), PdbOwnedValue::I64(value)) => {
+            Decimal64NoScale::from_raw(*value).to_decimal(*scale as i32)
+        }
+        (SearchFieldType::NumericBytes(..), PdbOwnedValue::Bytes(bytes)) => {
+            Decimal::from_bytes(bytes).ok()?
+        }
+        _ => return None,
+    };
+    decimal.is_finite().then(|| decimal.into_bytes())
+}
+
+fn rewrite_numeric_bucket_keys(json: &mut serde_json::Value, node: &PdbAggNodeLayout) {
+    let PdbAggNodeLayout::Terms { field, sub, .. } = node else {
+        return;
+    };
+    let Some(buckets) = json
+        .get_mut("buckets")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    for bucket in buckets {
+        if field.field_type.is_numeric()
+            && let Some(key) = bucket.get_mut("key")
+            && let Some(encoded) = key.as_str().and_then(|s| s.strip_prefix("\0pdb_numeric:"))
+        {
+            if encoded == "g" {
+                *key = serde_json::Value::Null;
+            } else {
+                let bytes = (0..encoded.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16).unwrap())
+                    .collect::<Vec<_>>();
+                let decimal = Decimal::from_bytes(&bytes).unwrap();
+                let number = serde_json::Number::from_str(&decimal.to_string()).unwrap();
+                *key = serde_json::Value::Number(number);
+            }
+        }
+        for (name, child) in sub {
+            if let Some(child_json) = bucket.get_mut(name) {
+                rewrite_numeric_bucket_keys(child_json, child);
+            }
+        }
     }
 }
 
@@ -1085,6 +1145,7 @@ impl Assembler<'_> {
         // The datetime sentinel is a valid timestamp, so it has to go before the
         // rewrite would turn it into one.
         scrub_missing_sentinel_value(&mut json);
+        rewrite_numeric_bucket_keys(&mut json, &entry.root);
         if !entry.datetime_fields.is_empty() {
             crate::postgres::customscan::mpp::try_run_on_main_thread(|_| {
                 rewrite_aggregate_result_json_timestamps_with(
@@ -1388,15 +1449,61 @@ mod tests {
         };
         assert_eq!(
             intermediate_key(PdbOwnedValue::Null, &numeric),
-            IntermediateKey::F64(f64::MAX)
-        );
-        assert_eq!(
-            intermediate_key(PdbOwnedValue::I64(149999), &numeric),
-            IntermediateKey::F64(1499.99)
+            IntermediateKey::Str("\0pdb_numeric:g".to_string())
         );
         assert_eq!(
             intermediate_key(PdbOwnedValue::Bool(true), &field("b")),
             IntermediateKey::Bool(true)
+        );
+    }
+
+    #[test]
+    fn numeric_terms_keep_exact_keys_through_rendering() {
+        let numeric = PdbAggFieldRef {
+            field_type: SearchFieldType::NumericBytes(pg_sys::NUMERICOID, None),
+            ..field("n")
+        };
+        let encoded_key = |value: &str| {
+            let bytes = Decimal::from_str(value).unwrap().into_bytes();
+            let IntermediateKey::Str(key) = intermediate_key(PdbOwnedValue::Bytes(bytes), &numeric)
+            else {
+                unreachable!()
+            };
+            key
+        };
+        let first = encoded_key("10");
+        let second = encoded_key("10.000000000000000001");
+        assert_ne!(first, second);
+        let numeric64 = PdbAggFieldRef {
+            field_type: SearchFieldType::Numeric64(pg_sys::NUMERICOID, 0),
+            ..field("n64")
+        };
+        assert_ne!(
+            intermediate_key(PdbOwnedValue::I64(999_999_999_999_999_998), &numeric64),
+            intermediate_key(PdbOwnedValue::I64(999_999_999_999_999_999), &numeric64)
+        );
+        let null = match intermediate_key(PdbOwnedValue::Null, &numeric) {
+            IntermediateKey::Str(key) => key,
+            _ => unreachable!(),
+        };
+        assert!(null > first && null > second);
+
+        let layout = PdbAggNodeLayout::Terms {
+            node_id: 0,
+            level: 0,
+            key_cols: vec![0],
+            doc_count_col: 1,
+            field: numeric,
+            sub: vec![],
+        };
+        let mut result = serde_json::json!({
+            "buckets": [{"key": first}, {"key": second}, {"key": null}]
+        });
+        rewrite_numeric_bucket_keys(&mut result, &layout);
+
+        assert_eq!(
+            serde_json::to_string(&result).unwrap(),
+            r#"{"buckets":[{"key":10},{"key":10.000000000000000001},{"key":null}]}"#
         );
     }
 }
